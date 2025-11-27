@@ -1,0 +1,9 @@
+tensorflow
+opencv-python
+mss
+pydirectinput
+pygetwindow
+pyautogui
+keyboard
+pillow
+numpy
