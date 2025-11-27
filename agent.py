@@ -6,172 +6,117 @@ from collections import deque
 
 import numpy as np
 import tensorflow as tf
-from tensorflow.keras import layers, Model
+from tensorflow.keras import layers, Model, optimizers
 
-from config import (ACTION_SIZE, DISCOUNT, EPSILON_DECAY, EPSILON_END,
-                    EPSILON_START, LEARNING_RATE, MIN_REPLAY_MEMORY_SIZE,
-                    MINIBATCH_SIZE, PER_ALPHA, PER_BETA, PER_EPSILON,
-                    REPLAY_MEMORY_SIZE, STATE_SHAPE, VECTOR_STATE_SHAPE)
+from config import (
+    ACTION_SIZE, DISCOUNT, EPSILON_DECAY, EPSILON_END,
+    EPSILON_START, LEARNING_RATE, MIN_REPLAY_MEMORY_SIZE,
+    MINIBATCH_SIZE, REPLAY_MEMORY_SIZE, STATE_SHAPE
+)
 
+# Ensure NPU/GPU is used if available
+try:
+    gpus = tf.config.list_physical_devices('GPU')
+    if gpus:
+        for gpu in gpus:
+            tf.config.experimental.set_memory_growth(gpu, True)
+    else:
+        # Check for NPU or other accelerators explicitly if needed
+        # Often NPUs are exposed as generic accelerators or XLA devices
+        pass
+except Exception as e:
+    print(f"Hardware configuration error: {e}")
 
-class PrioritizedReplayBuffer:
-    def __init__(self, capacity, alpha=PER_ALPHA):
-        self.capacity = capacity
-        self.alpha = alpha
-        self.buffer = deque(maxlen=capacity)
-        self.priorities = deque(maxlen=capacity)
-        self.max_priority = 1.0
-
-    def add(self, experience):
-        self.buffer.append(experience)
-        self.priorities.append(self.max_priority)
-
-    def sample(self, beta=PER_BETA):
-        priorities = np.array(self.priorities, dtype=np.float64)
-        probs = priorities ** self.alpha
-        probs /= probs.sum()
-
-        indices = np.random.choice(len(self.buffer), MINIBATCH_SIZE, p=probs)
-        experiences = [self.buffer[i] for i in indices]
-
-        total = len(self.buffer)
-        weights = (total * probs[indices]) ** (-beta)
-        weights /= weights.max()
-        weights = np.array(weights, dtype=np.float32)
-
-        return experiences, indices, weights
-
-    def update_priorities(self, indices, errors):
-        for i, error in zip(indices, errors):
-            priority = (abs(error) + PER_EPSILON) ** self.alpha
-            self.priorities[i] = priority
-            self.max_priority = max(self.max_priority, priority)
-
-    def __len__(self):
-        return len(self.buffer)
-
-
-class DQNAgent:
+class DRQNAgent:
     def __init__(self, model_name):
         self.model_name = model_name
-        self.replay_memory = PrioritizedReplayBuffer(REPLAY_MEMORY_SIZE)
+        self.replay_memory = deque(maxlen=REPLAY_MEMORY_SIZE)
         self.epsilon = EPSILON_START
-        self.beta = PER_BETA
-        self.model = self._create_dueling_dqn_model()
-        self.target_model = self._create_dueling_dqn_model()
+        self.model = self._create_drqn_model()
+        self.target_model = self._create_drqn_model()
         self.target_model.set_weights(self.model.get_weights())
 
-    def save_state(self, model_path, replay_path):
-        self.model.save_weights(model_path)
-        with open(replay_path, 'wb') as f:
-            pickle.dump({'replay_memory': self.replay_memory, 'epsilon': self.epsilon}, f)
-        print("Agent state saved.")
+    def _create_drqn_model(self):
+        # Input shape: (Sequence_Length, Height, Width, Channels)
+        input_layer = layers.Input(shape=STATE_SHAPE)
 
-    def load_state(self, model_path, replay_path):
-        if os.path.exists(model_path):
-            print(f"Loading model weights from: {model_path}")
-            self.model.load_weights(model_path)
-            self.target_model.set_weights(self.model.get_weights())
-        if os.path.exists(replay_path):
-            with open(replay_path, 'rb') as f:
-                data = pickle.load(f)
-                self.replay_memory = data['replay_memory']
-                self.epsilon = data['epsilon']
-            print(f"Replay memory loaded. Size: {len(self.replay_memory)}")
+        # TimeDistributed CNN to process each frame in the sequence
+        # Standard DQN feature extractor applied to each time step
+        x = layers.TimeDistributed(layers.Conv2D(32, (8, 8), strides=4, activation='relu'))(input_layer)
+        x = layers.TimeDistributed(layers.Conv2D(64, (4, 4), strides=2, activation='relu'))(x)
+        x = layers.TimeDistributed(layers.Conv2D(64, (3, 3), strides=1, activation='relu'))(x)
+        x = layers.TimeDistributed(layers.Flatten())(x)
 
-    def _create_dueling_dqn_model(self):
-        image_input = layers.Input(shape=STATE_SHAPE, name='image_input')
-        cnn = layers.Conv2D(32, (8, 8), strides=4, activation='relu')(image_input)
-        cnn = layers.Conv2D(64, (4, 4), strides=2, activation='relu')(cnn)
-        cnn = layers.Conv2D(64, (3, 3), strides=1, activation='relu')(cnn)
-        cnn_flattened = layers.Flatten()(cnn)
+        # LSTM Layer for temporal dependencies
+        x = layers.LSTM(512, activation='tanh')(x)
 
-        vector_input = layers.Input(shape=VECTOR_STATE_SHAPE, name='vector_input')
-        dense = layers.Dense(16, activation='relu')(vector_input)
+        # Output Layer
+        output = layers.Dense(ACTION_SIZE, activation='linear')(x)
 
-        combined = layers.Concatenate()([cnn_flattened, dense])
-
-        # Dueling DQN Architecture
-        value_stream = layers.Dense(512, activation='relu')(combined)
-        value = layers.Dense(1, activation='linear')(value_stream)
-
-        advantage_stream = layers.Dense(512, activation='relu')(combined)
-        advantage = layers.Dense(ACTION_SIZE, activation='linear')(advantage_stream)
-
-        # Combine value and advantage streams
-        output = value + (advantage - tf.reduce_mean(advantage, axis=1, keepdims=True))
-
-        model = Model(inputs=[image_input, vector_input], outputs=output)
-        model.compile(optimizer=tf.keras.optimizers.Adam(learning_rate=LEARNING_RATE), loss='huber')
+        model = Model(inputs=input_layer, outputs=output)
+        model.compile(optimizer=optimizers.Adam(learning_rate=LEARNING_RATE), loss='mse')
         return model
 
     def update_replay_memory(self, experience):
-        self.replay_memory.add(experience)
+        # experience: (state, action, reward, next_state, done)
+        self.replay_memory.append(experience)
 
     def get_action(self, state):
-        if random.random() > self.epsilon:
-            image_state, vector_state = state
-            q_values = self.model.predict({
-                'image_input': np.expand_dims(image_state, axis=0),
-                'vector_input': np.expand_dims(vector_state, axis=0)
-            }, verbose=0)
-            return np.argmax(q_values[0])
-        return random.randrange(ACTION_SIZE)
+        if np.random.rand() <= self.epsilon:
+            return random.randrange(ACTION_SIZE)
+
+        # State shape is (Sequence, H, W, C), need to add Batch dim -> (1, Seq, H, W, C)
+        state_tensor = np.expand_dims(state, axis=0)
+        q_values = self.model.predict(state_tensor, verbose=0)
+        return np.argmax(q_values[0])
 
     def train(self):
         if len(self.replay_memory) < MIN_REPLAY_MEMORY_SIZE:
             return
 
-        experiences, indices, weights = self.replay_memory.sample(self.beta)
+        minibatch = random.sample(self.replay_memory, MINIBATCH_SIZE)
 
-        current_states_img = np.array([exp[0][0] for exp in experiences])
-        current_states_vec = np.array([exp[0][1] for exp in experiences])
+        states = np.array([i[0] for i in minibatch])
+        actions = np.array([i[1] for i in minibatch])
+        rewards = np.array([i[2] for i in minibatch])
+        next_states = np.array([i[3] for i in minibatch])
+        dones = np.array([i[4] for i in minibatch])
 
-        next_states_img = np.array([exp[3][0] for exp in experiences])
-        next_states_vec = np.array([exp[3][1] for exp in experiences])
+        # Predict Q-values for current states
+        current_qs = self.model.predict(states, verbose=0)
 
-        current_q_values = self.model.predict({
-            'image_input': current_states_img, 'vector_input': current_states_vec
-        }, verbose=0, batch_size=MINIBATCH_SIZE)
+        # Predict Q-values for next states using Target Model
+        future_qs = self.target_model.predict(next_states, verbose=0)
 
-        # Double DQN: Use main model to select best action, target model to evaluate
-        next_actions = np.argmax(self.model.predict({
-            'image_input': next_states_img, 'vector_input': next_states_vec
-        }, verbose=0, batch_size=MINIBATCH_SIZE), axis=1)
+        X = []
+        Y = []
 
-        future_q_values = self.target_model.predict({
-            'image_input': next_states_img, 'vector_input': next_states_vec
-        }, verbose=0, batch_size=MINIBATCH_SIZE)
+        for index, (action, reward, done) in enumerate(zip(actions, rewards, dones)):
+            current_q = current_qs[index]
 
-        target_q_values = np.copy(current_q_values)
-        td_errors = []
-
-        for i, (state, action, reward, next_state, done) in enumerate(experiences):
-            if not done:
-                q_future = future_q_values[i][next_actions[i]]
-                new_q = reward + DISCOUNT * q_future
-            else:
+            if done:
                 new_q = reward
+            else:
+                new_q = reward + DISCOUNT * np.amax(future_qs[index])
 
-            old_q = current_q_values[i][action]
-            target_q_values[i][action] = new_q
-            td_errors.append(abs(old_q - new_q))
+            current_q[action] = new_q
 
-        self.model.fit(
-            {'image_input': current_states_img, 'vector_input': current_states_vec},
-            target_q_values,
-            batch_size=MINIBATCH_SIZE,
-            verbose=0,
-            shuffle=False,
-            sample_weight=weights
-        )
+            X.append(states[index])
+            Y.append(current_q)
 
-        self.replay_memory.update_priorities(indices, td_errors)
+        self.model.fit(np.array(X), np.array(Y), batch_size=MINIBATCH_SIZE, verbose=0, shuffle=False)
 
         if self.epsilon > EPSILON_END:
             self.epsilon *= EPSILON_DECAY
 
-        self.beta = min(1.0, self.beta + 0.001)
-
     def update_target_model(self):
         self.target_model.set_weights(self.model.get_weights())
+
+    def save_model(self):
+        self.model.save(f"{self.model_name}.keras")
+
+    def load_model(self):
+        if os.path.exists(f"{self.model_name}.keras"):
+            self.model = tf.keras.models.load_model(f"{self.model_name}.keras")
+            self.target_model.set_weights(self.model.get_weights())
+            print("Model loaded.")
